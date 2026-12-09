@@ -377,11 +377,6 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p shards
-          # Spread the first Drive call of parallel shards over ~1 minute; 20 VMs
-          # hitting Drive in the same second triggered "Quota exceeded" before.
-          stagger=$(( ((SHARD - 1) % 20) * 3 + RANDOM % 3 ))
-          echo "staggering Drive download by ${stagger}s"
-          sleep "$stagger"
           rclone_retry() {
             local attempt=1 max_attempts=7 delay=15 wait
             until "$@"; do

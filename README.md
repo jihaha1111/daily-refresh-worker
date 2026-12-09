@@ -84,9 +84,11 @@ row, doubling the request delay; after 20 clean rows the delay halves back
 toward `sleep_seconds`. Only when the retries run out are the remaining rows
 marked `unexecuted_after_rate_limit` as before. Each probed row is written to
 the shard CSV immediately, and the shard CSV is uploaded even if the probe step
-fails. Shard Drive downloads are staggered by shard index (0-60s) and every
-rclone retry is jittered, because 20 VMs calling Drive in the same second hit
-the shared rclone client quota.
+fails. Every rclone retry is jittered and retried up to 7 times: the
+`RCLONE_CONFIG_GDRIVE` remote uses rclone's shared public OAuth client, whose
+Drive quota is shared by all rclone users, so "Quota exceeded" appears even
+when only one job is calling Drive. The lasting fix is a dedicated Google OAuth
+client_id/client_secret in that remote.
 
 The workflow pins `apify-fingerprint-datapoints==0.13.0` and smoke-imports
 the selected Scrapling fetcher before installing its browser runtime. This
