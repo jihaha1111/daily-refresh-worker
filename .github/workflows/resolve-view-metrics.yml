@@ -18,19 +18,19 @@ on:
       max_parallel:
         description: "Maximum concurrent shard jobs"
         required: true
-        default: "1"
+        default: "20"
       shard_size:
         description: "Rows per shard"
         required: true
-        default: "50"
+        default: "9999"
       target_shard_count:
         description: "Optional exact balanced shard count. 0 keeps shard_size chunking."
         required: true
-        default: "0"
+        default: "20"
       max_rows:
         description: "Smoke limit. 0 processes all rows."
         required: true
-        default: "10"
+        default: "0"
       probe_mode:
         description: "Probe implementation: static, scrapling-dynamic, or scrapling-stealth"
         required: true
@@ -55,6 +55,10 @@ on:
         description: "Delay between requests inside each shard"
         required: true
         default: "1"
+      rate_limit_retries:
+        description: "Backoff retries per shard after HTTP 429/403 before marking the rest unexecuted"
+        required: true
+        default: "3"
       progress_interval:
         description: "Sanitized progress log interval"
         required: true
@@ -109,6 +113,7 @@ jobs:
           MISSING_COUNT_ATTEMPTS: ${{ inputs.missing_count_attempts }}
           MISSING_COUNT_SLEEP_SECONDS: ${{ inputs.missing_count_sleep_seconds }}
           SLEEP_SECONDS: ${{ inputs.sleep_seconds }}
+          RATE_LIMIT_RETRIES: ${{ inputs.rate_limit_retries }}
           PROGRESS_INTERVAL: ${{ inputs.progress_interval }}
           LOG_DIAGNOSTICS: ${{ inputs.log_diagnostics }}
           UPLOAD_TO_DRIVE: ${{ inputs.upload_to_drive }}
@@ -136,6 +141,7 @@ jobs:
           if ! [[ "$MISSING_COUNT_ATTEMPTS" =~ ^[0-9]+$ ]] || [ "$MISSING_COUNT_ATTEMPTS" -eq 0 ]; then echo "missing_count_attempts must be positive"; exit 1; fi
           if ! [[ "$MISSING_COUNT_SLEEP_SECONDS" =~ ^[0-9]+([.][0-9]+)?$ ]]; then echo "missing_count_sleep_seconds must be non-negative"; exit 1; fi
           if ! [[ "$SLEEP_SECONDS" =~ ^[0-9]+([.][0-9]+)?$ ]]; then echo "sleep_seconds must be non-negative"; exit 1; fi
+          if ! [[ "$RATE_LIMIT_RETRIES" =~ ^[0-9]+$ ]] || [ "$RATE_LIMIT_RETRIES" -gt 6 ]; then echo "rate_limit_retries must be 0..6"; exit 1; fi
           if ! [[ "$PROGRESS_INTERVAL" =~ ^[0-9]+$ ]]; then echo "progress_interval must be non-negative"; exit 1; fi
           if [ "$LOG_DIAGNOSTICS" != "true" ] && [ "$LOG_DIAGNOSTICS" != "false" ]; then echo "log_diagnostics must be true or false"; exit 1; fi
           if [ "$UPLOAD_TO_DRIVE" != "true" ]; then echo "public operational runs must upload to Drive"; exit 1; fi
@@ -181,13 +187,14 @@ jobs:
           fi
           mkdir -p drive-inputs
           rclone_retry() {
-            local attempt=1 max_attempts=5 delay=15
+            local attempt=1 max_attempts=7 delay=15 wait
             until "$@"; do
               if [ "$attempt" -ge "$max_attempts" ]; then return 1; fi
-              echo "rclone attempt $attempt failed; retrying in ${delay}s"
-              sleep "$delay"
+              wait=$((delay + RANDOM % (delay + 1)))
+              echo "rclone attempt $attempt failed; retrying in ${wait}s"
+              sleep "$wait"
               attempt=$((attempt + 1))
-              delay=$((delay * 2))
+              if [ "$delay" -lt 120 ]; then delay=$((delay * 2)); fi
             done
           }
           rclone_retry rclone --contimeout 10s --timeout 60s copyto "$run_remote_dir/$input_name" "drive-inputs/$input_name"
@@ -214,13 +221,14 @@ jobs:
           set -euo pipefail
           mkdir -p prepared shards
           rclone_retry() {
-            local attempt=1 max_attempts=5 delay=15
+            local attempt=1 max_attempts=7 delay=15 wait
             until "$@"; do
               if [ "$attempt" -ge "$max_attempts" ]; then return 1; fi
-              echo "rclone attempt $attempt failed; retrying in ${delay}s"
-              sleep "$delay"
+              wait=$((delay + RANDOM % (delay + 1)))
+              echo "rclone attempt $attempt failed; retrying in ${wait}s"
+              sleep "$wait"
               attempt=$((attempt + 1))
-              delay=$((delay * 2))
+              if [ "$delay" -lt 120 ]; then delay=$((delay * 2)); fi
             done
           }
 
@@ -280,13 +288,14 @@ jobs:
         run: |
           set -euo pipefail
           rclone_retry() {
-            local attempt=1 max_attempts=5 delay=15
+            local attempt=1 max_attempts=7 delay=15 wait
             until "$@"; do
               if [ "$attempt" -ge "$max_attempts" ]; then return 1; fi
-              echo "rclone attempt $attempt failed; retrying in ${delay}s"
-              sleep "$delay"
+              wait=$((delay + RANDOM % (delay + 1)))
+              echo "rclone attempt $attempt failed; retrying in ${wait}s"
+              sleep "$wait"
               attempt=$((attempt + 1))
-              delay=$((delay * 2))
+              if [ "$delay" -lt 120 ]; then delay=$((delay * 2)); fi
             done
           }
           if [ "$LOOKUP_SCOPE" = "amazon_jp" ]; then
@@ -368,14 +377,20 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p shards
+          # Spread the first Drive call of parallel shards over ~1 minute; 20 VMs
+          # hitting Drive in the same second triggered "Quota exceeded" before.
+          stagger=$(( ((SHARD - 1) % 20) * 3 + RANDOM % 3 ))
+          echo "staggering Drive download by ${stagger}s"
+          sleep "$stagger"
           rclone_retry() {
-            local attempt=1 max_attempts=5 delay=15
+            local attempt=1 max_attempts=7 delay=15 wait
             until "$@"; do
               if [ "$attempt" -ge "$max_attempts" ]; then return 1; fi
-              echo "rclone attempt $attempt failed; retrying in ${delay}s"
-              sleep "$delay"
+              wait=$((delay + RANDOM % (delay + 1)))
+              echo "rclone attempt $attempt failed; retrying in ${wait}s"
+              sleep "$wait"
               attempt=$((attempt + 1))
-              delay=$((delay * 2))
+              if [ "$delay" -lt 120 ]; then delay=$((delay * 2)); fi
             done
           }
           if [ "$LOOKUP_SCOPE" = "amazon_jp" ]; then
@@ -395,6 +410,7 @@ jobs:
           MISSING_COUNT_ATTEMPTS: ${{ inputs.missing_count_attempts }}
           MISSING_COUNT_SLEEP_SECONDS: ${{ inputs.missing_count_sleep_seconds }}
           SLEEP_SECONDS: ${{ inputs.sleep_seconds }}
+          RATE_LIMIT_RETRIES: ${{ inputs.rate_limit_retries }}
           PROGRESS_INTERVAL: ${{ inputs.progress_interval }}
           LOG_DIAGNOSTICS: ${{ inputs.log_diagnostics }}
           PROBE_MODE: ${{ inputs.probe_mode }}
@@ -412,10 +428,12 @@ jobs:
             --missing-count-attempts "$MISSING_COUNT_ATTEMPTS" \
             --missing-count-sleep-seconds "$MISSING_COUNT_SLEEP_SECONDS" \
             --sleep-seconds "$SLEEP_SECONDS" \
+            --rate-limit-retries "$RATE_LIMIT_RETRIES" \
             --progress-interval "$PROGRESS_INTERVAL" \
             "${diagnostic_args[@]}"
 
       - name: Upload shard result to Drive
+        if: ${{ !cancelled() && hashFiles(format('shard-results/shard-{0}.csv', matrix.shard)) != '' }}
         shell: bash
         env:
           LOOKUP_SCOPE: ${{ inputs.lookup_scope }}
@@ -431,13 +449,14 @@ jobs:
           fi
           destination="$run_remote_dir/view-shard-results/$GITHUB_RUN_ID"
           rclone_retry() {
-            local attempt=1 max_attempts=5 delay=15
+            local attempt=1 max_attempts=7 delay=15 wait
             until "$@"; do
               if [ "$attempt" -ge "$max_attempts" ]; then return 1; fi
-              echo "rclone attempt $attempt failed; retrying in ${delay}s"
-              sleep "$delay"
+              wait=$((delay + RANDOM % (delay + 1)))
+              echo "rclone attempt $attempt failed; retrying in ${wait}s"
+              sleep "$wait"
               attempt=$((attempt + 1))
-              delay=$((delay * 2))
+              if [ "$delay" -lt 120 ]; then delay=$((delay * 2)); fi
             done
           }
           rclone_retry rclone mkdir "$destination"
@@ -488,13 +507,14 @@ jobs:
           set -euo pipefail
           mkdir -p prepared shard-results
           rclone_retry() {
-            local attempt=1 max_attempts=5 delay=15
+            local attempt=1 max_attempts=7 delay=15 wait
             until "$@"; do
               if [ "$attempt" -ge "$max_attempts" ]; then return 1; fi
-              echo "rclone attempt $attempt failed; retrying in ${delay}s"
-              sleep "$delay"
+              wait=$((delay + RANDOM % (delay + 1)))
+              echo "rclone attempt $attempt failed; retrying in ${wait}s"
+              sleep "$wait"
               attempt=$((attempt + 1))
-              delay=$((delay * 2))
+              if [ "$delay" -lt 120 ]; then delay=$((delay * 2)); fi
             done
           }
           if [ "$LOOKUP_SCOPE" = "amazon_jp" ]; then
@@ -562,13 +582,14 @@ jobs:
           cp "view-results/threads-viewcount-${TARGET_DATE}.csv" drive-upload/
           cp "view-results/view-lookup-manifest-${TARGET_DATE}.json" drive-upload/
           rclone_retry() {
-            local attempt=1 max_attempts=5 delay=15
+            local attempt=1 max_attempts=7 delay=15 wait
             until "$@"; do
               if [ "$attempt" -ge "$max_attempts" ]; then return 1; fi
-              echo "rclone attempt $attempt failed; retrying in ${delay}s"
-              sleep "$delay"
+              wait=$((delay + RANDOM % (delay + 1)))
+              echo "rclone attempt $attempt failed; retrying in ${wait}s"
+              sleep "$wait"
               attempt=$((attempt + 1))
-              delay=$((delay * 2))
+              if [ "$delay" -lt 120 ]; then delay=$((delay * 2)); fi
             done
           }
           rclone_retry rclone mkdir "$destination"

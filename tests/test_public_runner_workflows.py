@@ -90,5 +90,16 @@ class PublicRunnerWorkflowTests(unittest.TestCase):
         )
 
 
+    def test_view_metrics_full_run_defaults_backoff_and_drive_stagger(self) -> None:
+        text = (WORKFLOWS / "resolve-view-metrics.yml").read_text(encoding="utf-8")
+        self.assertIn('description: "Smoke limit. 0 processes all rows."\n        required: true\n        default: "0"', text)
+        self.assertIn('description: "Maximum concurrent shard jobs"\n        required: true\n        default: "20"', text)
+        self.assertIn("rate_limit_retries:", text)
+        self.assertIn('--rate-limit-retries "$RATE_LIMIT_RETRIES"', text)
+        self.assertIn('staggering Drive download by ${stagger}s', text)
+        self.assertIn("RANDOM % (delay + 1)", text)
+        self.assertNotIn("max_attempts=5", text)
+        self.assertIn("hashFiles(format('shard-results/shard-{0}.csv', matrix.shard))", text)
+
 if __name__ == "__main__":
     unittest.main()
