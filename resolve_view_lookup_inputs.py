@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -92,22 +94,43 @@ def cmd_split_shards(args: argparse.Namespace) -> int:
 
 def cmd_probe_shard(args: argparse.Namespace) -> int:
     rows = read_numbered_rows(Path(args.input))
-    results = probe_lookup_rows(
-        rows,
-        timeout_seconds=args.timeout_seconds,
-        sleep_seconds=args.sleep_seconds,
-        user_agent=args.user_agent,
-        probe_mode=args.probe_mode,
-        fetch_attempts=args.fetch_attempts,
-        retry_sleep_seconds=args.retry_sleep_seconds,
-        missing_count_attempts=args.missing_count_attempts,
-        missing_count_sleep_seconds=args.missing_count_sleep_seconds,
-        stop_on_rate_limit=not args.no_stop_on_rate_limit,
-        progress_interval=args.progress_interval,
-        diagnostic_log=args.log_diagnostics,
-        progress_stream=sys.stdout,
-    )
-    write_csv_rows(Path(args.output), results, VIEW_LOOKUP_STATE_FIELDS)
+    output_path = Path(args.output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = list(VIEW_LOOKUP_STATE_FIELDS)
+    # Write each row as soon as it is known so a crash or timeout keeps partial results.
+    partial_file = output_path.open("w", encoding="utf-8", newline="")
+    partial_writer = csv.DictWriter(partial_file, fieldnames=fieldnames)
+    partial_writer.writeheader()
+    partial_file.flush()
+
+    def write_partial(row: Dict[str, Any]) -> None:
+        partial_writer.writerow({field: row.get(field, "") for field in fieldnames})
+        partial_file.flush()
+
+    started = time.monotonic()
+    try:
+        results = probe_lookup_rows(
+            rows,
+            on_result=write_partial,
+            rate_limit_retries=args.rate_limit_retries,
+            rate_limit_backoff_seconds=args.rate_limit_backoff_seconds,
+            timeout_seconds=args.timeout_seconds,
+            sleep_seconds=args.sleep_seconds,
+            user_agent=args.user_agent,
+            probe_mode=args.probe_mode,
+            fetch_attempts=args.fetch_attempts,
+            retry_sleep_seconds=args.retry_sleep_seconds,
+            missing_count_attempts=args.missing_count_attempts,
+            missing_count_sleep_seconds=args.missing_count_sleep_seconds,
+            stop_on_rate_limit=not args.no_stop_on_rate_limit,
+            progress_interval=args.progress_interval,
+            diagnostic_log=args.log_diagnostics,
+            progress_stream=sys.stdout,
+        )
+    finally:
+        partial_file.close()
+    elapsed = time.monotonic() - started
+    write_csv_rows(output_path, results, VIEW_LOOKUP_STATE_FIELDS)
     status_counts: Dict[str, int] = {}
     for row in results:
         status = str(row.get("view_lookup_status") or "unknown")
@@ -118,6 +141,8 @@ def cmd_probe_shard(args: argparse.Namespace) -> int:
             "output_rows": len(results),
             "probe_mode": args.probe_mode,
             "status_counts": status_counts,
+            "elapsed_seconds": round(elapsed, 1),
+            "seconds_per_row": round(elapsed / len(results), 3) if results else None,
         }
     )
     return 0
@@ -198,6 +223,18 @@ def build_parser() -> argparse.ArgumentParser:
     probe_shard.add_argument("--missing-count-sleep-seconds", type=non_negative_float, default=0.0)
     probe_shard.add_argument("--log-diagnostics", action="store_true")
     probe_shard.add_argument("--no-stop-on-rate-limit", action="store_true")
+    probe_shard.add_argument(
+        "--rate-limit-retries",
+        type=non_negative_int,
+        default=0,
+        help="Retry a rate-limited row this many times with exponential backoff before stopping the shard.",
+    )
+    probe_shard.add_argument(
+        "--rate-limit-backoff-seconds",
+        type=non_negative_float,
+        default=60.0,
+        help="First backoff after a rate limit; doubles on each further retry.",
+    )
     probe_shard.set_defaults(func=cmd_probe_shard)
 
     merge = subparsers.add_parser("merge")

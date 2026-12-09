@@ -63,6 +63,7 @@ For full operational runs use:
 - `max_parallel=20`
 - `target_shard_count=20`
 - `shard_size=9999`
+- `rate_limit_retries=3`
 - `probe_mode=scrapling-dynamic`
 - `timeout_seconds=20`
 - `fetch_attempts=2`
@@ -72,6 +73,22 @@ For full operational runs use:
 - `progress_interval=25`
 - `log_diagnostics=false`
 - `upload_to_drive=true`
+
+`max_rows`, `max_parallel`, `target_shard_count`, `shard_size`, and
+`rate_limit_retries` now default to these full-run values, so a dispatch that
+omits them no longer silently processes only 10 rows on one VM.
+
+Static mode reuses one keep-alive connection per shard and accepts gzip. On
+HTTP 429/403 a shard waits 60s, 120s, 240s (plus jitter) and retries the same
+row, doubling the request delay; after 20 clean rows the delay halves back
+toward `sleep_seconds`. Only when the retries run out are the remaining rows
+marked `unexecuted_after_rate_limit` as before. Each probed row is written to
+the shard CSV immediately, and the shard CSV is uploaded even if the probe step
+fails. Every rclone retry is jittered and retried up to 7 times: the
+`RCLONE_CONFIG_GDRIVE` remote uses rclone's shared public OAuth client, whose
+Drive quota is shared by all rclone users, so "Quota exceeded" appears even
+when only one job is calling Drive. The lasting fix is a dedicated Google OAuth
+client_id/client_secret in that remote.
 
 The workflow pins `apify-fingerprint-datapoints==0.13.0` and smoke-imports
 the selected Scrapling fetcher before installing its browser runtime. This

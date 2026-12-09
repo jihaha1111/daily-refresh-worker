@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import html
+import http.client
 import json
 import logging
+import random
 import re
 import time
+import zlib
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -15,7 +19,7 @@ from io import StringIO
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, TextIO, Tuple
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 from urllib.request import Request, urlopen
 
 from .lookup_prepare import read_csv_rows, write_csv_rows, write_json
@@ -402,6 +406,121 @@ def http_get(url: str, timeout_seconds: float, user_agent: str) -> HttpResponse:
         return HttpResponse(status=0, body="", final_url=url, error=exc.__class__.__name__)
 
 
+REDIRECT_HTTP_STATUSES = {301, 302, 303, 307, 308}
+_STALE_CONNECTION_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
+
+
+def decode_http_body(raw: bytes, content_encoding: str) -> str:
+    encoding = (content_encoding or "").strip().lower()
+    try:
+        if encoding == "gzip":
+            raw = gzip.decompress(raw)
+        elif encoding == "deflate":
+            try:
+                raw = zlib.decompress(raw)
+            except zlib.error:
+                raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+    except (OSError, EOFError, zlib.error):
+        pass
+    return raw.decode("utf-8", errors="replace")
+
+
+class KeepAliveHttpClient:
+    """Static GET client that reuses one TLS connection per host and asks for gzip.
+
+    urllib opens a fresh TCP+TLS connection for every request and downloads the
+    uncompressed page. A shard probes hundreds of pages on the same host, so
+    reusing the connection and accepting gzip removes most of the per-row
+    network overhead without changing request pacing.
+    """
+
+    def __init__(self, timeout_seconds: float, user_agent: str, *, max_redirects: int = 5) -> None:
+        self.timeout_seconds = timeout_seconds
+        self.user_agent = user_agent
+        self.max_redirects = max_redirects
+        self._connections: Dict[Tuple[str, str], http.client.HTTPConnection] = {}
+
+    def _connection(self, scheme: str, netloc: str) -> http.client.HTTPConnection:
+        key = (scheme, netloc)
+        conn = self._connections.get(key)
+        if conn is None:
+            timeout = self.timeout_seconds or None
+            if scheme == "https":
+                conn = http.client.HTTPSConnection(netloc, timeout=timeout)
+            else:
+                conn = http.client.HTTPConnection(netloc, timeout=timeout)
+            self._connections[key] = conn
+        return conn
+
+    def _drop(self, scheme: str, netloc: str) -> None:
+        conn = self._connections.pop((scheme, netloc), None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        for scheme, netloc in list(self._connections):
+            self._drop(scheme, netloc)
+
+    def _request_once(self, url: str) -> Tuple[int, str, Dict[str, str], str]:
+        parts = urlsplit(url)
+        scheme = parts.scheme.lower()
+        path = parts.path or "/"
+        if parts.query:
+            path = f"{path}?{parts.query}"
+        headers = {
+            "User-Agent": self.user_agent,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Encoding": "gzip, deflate",
+            "Connection": "keep-alive",
+        }
+        for attempt in (1, 2):
+            conn = self._connection(scheme, parts.netloc)
+            try:
+                conn.request("GET", path, headers=headers)
+                response = conn.getresponse()
+                raw = response.read()
+            except _STALE_CONNECTION_ERRORS:
+                # A kept-alive socket the server already closed; reconnect once.
+                self._drop(scheme, parts.netloc)
+                if attempt == 2:
+                    raise
+                continue
+            except Exception:
+                self._drop(scheme, parts.netloc)
+                raise
+            response_headers = {name.lower(): value for name, value in response.getheaders()}
+            if response.will_close:
+                self._drop(scheme, parts.netloc)
+            body = decode_http_body(raw, response_headers.get("content-encoding", ""))
+            return int(response.status), body, response_headers, str(response.reason or "")
+        raise http.client.HTTPException("unreachable")
+
+    def get(self, url: str) -> HttpResponse:
+        current = url
+        try:
+            for _ in range(self.max_redirects + 1):
+                status, body, headers, reason = self._request_once(current)
+                location = headers.get("location")
+                if status in REDIRECT_HTTP_STATUSES and location:
+                    current = urljoin(current, location)
+                    continue
+                error = f"HTTP Error {status}: {reason}" if status >= 400 else ""
+                return HttpResponse(status=status, body=body, final_url=current, error=error)
+            return HttpResponse(status=0, body="", final_url=current, error="too_many_redirects")
+        except (OSError, TimeoutError, UnicodeError, ValueError, http.client.HTTPException) as exc:
+            reason = str(exc) or exc.__class__.__name__
+            return HttpResponse(status=0, body="", final_url=current, error=reason)
+
+
 def response_body_text(response: Any) -> str:
     body = getattr(response, "body", None)
     if isinstance(body, bytes):
@@ -600,7 +719,7 @@ def scrapling_fetch(
 
 def fetch_for_mode(probe_mode: str, timeout_seconds: float, user_agent: str) -> Callable[[str], HttpResponse]:
     if probe_mode == "static":
-        return lambda next_url: http_get(next_url, timeout_seconds, user_agent)
+        return KeepAliveHttpClient(timeout_seconds, user_agent).get
     if probe_mode == "scrapling-dynamic":
         return lambda next_url: scrapling_fetch(next_url, timeout_seconds, user_agent, stealth=False)
     if probe_mode == "scrapling-stealth":
@@ -953,26 +1072,75 @@ def probe_lookup_rows(
     progress_interval: int = 0,
     diagnostic_log: bool = False,
     progress_stream: Optional[TextIO] = None,
+    rate_limit_retries: int = 0,
+    rate_limit_backoff_seconds: float = 60.0,
+    rate_limit_recovery_rows: int = 20,
+    on_result: Optional[Callable[[Dict[str, Any]], None]] = None,
+    sleep_func: Callable[[float], None] = time.sleep,
 ) -> List[Dict[str, Any]]:
+    """Probe rows in order.
+
+    On a rate-limit response the same row is retried up to ``rate_limit_retries``
+    times after an exponential backoff (``rate_limit_backoff_seconds`` * 2**n,
+    plus jitter). Each backoff also doubles the delay between later requests;
+    after ``rate_limit_recovery_rows`` consecutive non-rate-limited rows the
+    delay halves again until it is back at ``sleep_seconds``. Only when the
+    retries are used up does the old stop-and-mark-unexecuted behavior apply.
+    ``on_result`` receives every final row as soon as it is known so callers
+    can persist partial progress.
+    """
     source_rows = list(rows)
     results: List[Dict[str, Any]] = []
+    if fetch_func is None:
+        # Build the fetcher once so static mode keeps one connection per shard.
+        fetch_func = fetch_for_mode(probe_mode, timeout_seconds, user_agent)
+    current_sleep = sleep_seconds
+    rate_limit_waits = 0
+    rows_since_rate_limit = 0
+
+    def emit(result_row: Dict[str, Any]) -> None:
+        results.append(result_row)
+        if on_result is not None:
+            on_result(result_row)
 
     for index, row in enumerate(source_rows):
-        if index > 0 and sleep_seconds > 0:
-            time.sleep(sleep_seconds)
-        result = probe_lookup_row(
-            row,
-            timeout_seconds=timeout_seconds,
-            user_agent=user_agent,
-            probe_mode=probe_mode,
-            fetch_func=fetch_func,
-            fetch_attempts=fetch_attempts,
-            retry_sleep_seconds=retry_sleep_seconds,
-            missing_count_attempts=missing_count_attempts,
-            missing_count_sleep_seconds=missing_count_sleep_seconds,
-            resolved_at=resolved_at,
-        )
-        results.append(result)
+        if index > 0 and current_sleep > 0:
+            sleep_func(current_sleep)
+        while True:
+            result = probe_lookup_row(
+                row,
+                timeout_seconds=timeout_seconds,
+                user_agent=user_agent,
+                probe_mode=probe_mode,
+                fetch_func=fetch_func,
+                fetch_attempts=fetch_attempts,
+                retry_sleep_seconds=retry_sleep_seconds,
+                missing_count_attempts=missing_count_attempts,
+                missing_count_sleep_seconds=missing_count_sleep_seconds,
+                resolved_at=resolved_at,
+            )
+            if result.get("view_lookup_status") != "rate_limited" or rate_limit_waits >= rate_limit_retries:
+                break
+            wait_seconds = rate_limit_backoff_seconds * (2 ** rate_limit_waits)
+            wait_seconds += random.uniform(0, max(1.0, wait_seconds * 0.1))
+            rate_limit_waits += 1
+            rows_since_rate_limit = 0
+            current_sleep = max(current_sleep * 2, sleep_seconds, 1.0)
+            if progress_stream:
+                progress_stream.write(
+                    "view lookup rate limited: "
+                    f"backoff={wait_seconds:.0f}s retry={rate_limit_waits}/{rate_limit_retries} "
+                    f"next_sleep={current_sleep:.1f}s processed={len(results)}/{len(source_rows)}\n"
+                )
+                progress_stream.flush()
+            sleep_func(wait_seconds)
+
+        if result.get("view_lookup_status") != "rate_limited":
+            rows_since_rate_limit += 1
+            if current_sleep > sleep_seconds and rows_since_rate_limit >= max(1, rate_limit_recovery_rows):
+                current_sleep = max(sleep_seconds, current_sleep / 2)
+                rows_since_rate_limit = 0
+        emit(result)
 
         if diagnostic_log and progress_stream:
             progress_stream.write(diagnostic_log_line(result) + "\n")
@@ -987,7 +1155,7 @@ def probe_lookup_rows(
                     diagnostic_event="unexecuted_after_rate_limit",
                     resolved_at=resolved_at,
                 )
-                results.append(remaining_result)
+                emit(remaining_result)
                 if diagnostic_log and progress_stream:
                     progress_stream.write(diagnostic_log_line(remaining_result) + "\n")
                     progress_stream.flush()
