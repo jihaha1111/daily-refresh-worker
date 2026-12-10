@@ -118,5 +118,18 @@ class PublicRunnerWorkflowTests(unittest.TestCase):
         self.assertIn("      - reprobe\n", finalize)
         self.assertIn("needs.reprobe.result == 'skipped'", finalize)
 
+    def test_view_metrics_installs_pinned_rclone_binary_with_checksum(self) -> None:
+        text = (WORKFLOWS / "resolve-view-metrics.yml").read_text(encoding="utf-8")
+        self.assertRegex(text, r"\n  RCLONE_VERSION: v\d+\.\d+\.\d+\n")
+        self.assertRegex(text, r"\n  RCLONE_SHA256: [0-9a-f]{64}\n")
+        steps = text.split("      - name: Install rclone\n")[1:]
+        self.assertEqual(len(steps), 5)  # prepare, probe, plan_retry, reprobe, finalize
+        for step in steps:
+            body = step.split("      - name:", 1)[0]
+            self.assertIn("https://downloads.rclone.org/${RCLONE_VERSION}/$zip", body)
+            self.assertIn('sha256sum --check --quiet -', body)
+            # apt stays only as a fallback after a failed download or checksum.
+            self.assertLess(body.index("sha256sum"), body.index("apt-get update"))
+
 if __name__ == "__main__":
     unittest.main()
