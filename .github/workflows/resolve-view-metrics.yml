@@ -76,9 +76,10 @@ permissions:
   contents: read
 
 env:
-  # Same version as the local Mac that owns the Drive OAuth config.
-  RCLONE_VERSION: v1.73.5
-  RCLONE_SHA256: 932cf4b7484de74d82b4875488e0009469fd21f9904673385184520fe11a1bf0
+  # Same version as the local Mac that owns the Drive OAuth config. Not named
+  # RCLONE_*: rclone reads those variables as its own flags (RCLONE_VERSION = --version).
+  PINNED_RCLONE_VERSION: v1.73.5
+  PINNED_RCLONE_SHA256: 932cf4b7484de74d82b4875488e0009469fd21f9904673385184520fe11a1bf0
 
 concurrency:
   group: resolve-view-metrics-${{ inputs.lookup_scope }}-${{ inputs.target_date }}
@@ -160,10 +161,10 @@ jobs:
           set -euo pipefail
           # Pinned release binary with checksum: a few seconds, while
           # installing from apt took 13-182 s per runner (2026-12-11).
-          zip="rclone-${RCLONE_VERSION}-linux-amd64.zip"
-          if curl -fsSL --retry 3 --retry-delay 2 --max-time 90 -o "/tmp/$zip" "https://downloads.rclone.org/${RCLONE_VERSION}/$zip" \
-            && echo "$RCLONE_SHA256  /tmp/$zip" | sha256sum --check --quiet -; then
-            unzip -q -o -j "/tmp/$zip" "rclone-${RCLONE_VERSION}-linux-amd64/rclone" -d /tmp/rclone-bin
+          zip="rclone-${PINNED_RCLONE_VERSION}-linux-amd64.zip"
+          if curl -fsSL --retry 3 --retry-delay 2 --max-time 90 -o "/tmp/$zip" "https://downloads.rclone.org/${PINNED_RCLONE_VERSION}/$zip" \
+            && echo "$PINNED_RCLONE_SHA256  /tmp/$zip" | sha256sum --check --quiet -; then
+            unzip -q -o -j "/tmp/$zip" "rclone-${PINNED_RCLONE_VERSION}-linux-amd64/rclone" -d /tmp/rclone-bin
             sudo install -m 0755 /tmp/rclone-bin/rclone /usr/local/bin/rclone
           else
             echo "::warning::pinned rclone download or checksum failed; falling back to apt"
@@ -371,10 +372,10 @@ jobs:
           set -euo pipefail
           # Pinned release binary with checksum: a few seconds, while
           # installing from apt took 13-182 s per runner (2026-12-11).
-          zip="rclone-${RCLONE_VERSION}-linux-amd64.zip"
-          if curl -fsSL --retry 3 --retry-delay 2 --max-time 90 -o "/tmp/$zip" "https://downloads.rclone.org/${RCLONE_VERSION}/$zip" \
-            && echo "$RCLONE_SHA256  /tmp/$zip" | sha256sum --check --quiet -; then
-            unzip -q -o -j "/tmp/$zip" "rclone-${RCLONE_VERSION}-linux-amd64/rclone" -d /tmp/rclone-bin
+          zip="rclone-${PINNED_RCLONE_VERSION}-linux-amd64.zip"
+          if curl -fsSL --retry 3 --retry-delay 2 --max-time 90 -o "/tmp/$zip" "https://downloads.rclone.org/${PINNED_RCLONE_VERSION}/$zip" \
+            && echo "$PINNED_RCLONE_SHA256  /tmp/$zip" | sha256sum --check --quiet -; then
+            unzip -q -o -j "/tmp/$zip" "rclone-${PINNED_RCLONE_VERSION}-linux-amd64/rclone" -d /tmp/rclone-bin
             sudo install -m 0755 /tmp/rclone-bin/rclone /usr/local/bin/rclone
           else
             echo "::warning::pinned rclone download or checksum failed; falling back to apt"
@@ -510,10 +511,10 @@ jobs:
           set -euo pipefail
           # Pinned release binary with checksum: a few seconds, while
           # installing from apt took 13-182 s per runner (2026-12-11).
-          zip="rclone-${RCLONE_VERSION}-linux-amd64.zip"
-          if curl -fsSL --retry 3 --retry-delay 2 --max-time 90 -o "/tmp/$zip" "https://downloads.rclone.org/${RCLONE_VERSION}/$zip" \
-            && echo "$RCLONE_SHA256  /tmp/$zip" | sha256sum --check --quiet -; then
-            unzip -q -o -j "/tmp/$zip" "rclone-${RCLONE_VERSION}-linux-amd64/rclone" -d /tmp/rclone-bin
+          zip="rclone-${PINNED_RCLONE_VERSION}-linux-amd64.zip"
+          if curl -fsSL --retry 3 --retry-delay 2 --max-time 90 -o "/tmp/$zip" "https://downloads.rclone.org/${PINNED_RCLONE_VERSION}/$zip" \
+            && echo "$PINNED_RCLONE_SHA256  /tmp/$zip" | sha256sum --check --quiet -; then
+            unzip -q -o -j "/tmp/$zip" "rclone-${PINNED_RCLONE_VERSION}-linux-amd64/rclone" -d /tmp/rclone-bin
             sudo install -m 0755 /tmp/rclone-bin/rclone /usr/local/bin/rclone
           else
             echo "::warning::pinned rclone download or checksum failed; falling back to apt"
@@ -619,10 +620,10 @@ jobs:
           set -euo pipefail
           # Pinned release binary with checksum: a few seconds, while
           # installing from apt took 13-182 s per runner (2026-12-11).
-          zip="rclone-${RCLONE_VERSION}-linux-amd64.zip"
-          if curl -fsSL --retry 3 --retry-delay 2 --max-time 90 -o "/tmp/$zip" "https://downloads.rclone.org/${RCLONE_VERSION}/$zip" \
-            && echo "$RCLONE_SHA256  /tmp/$zip" | sha256sum --check --quiet -; then
-            unzip -q -o -j "/tmp/$zip" "rclone-${RCLONE_VERSION}-linux-amd64/rclone" -d /tmp/rclone-bin
+          zip="rclone-${PINNED_RCLONE_VERSION}-linux-amd64.zip"
+          if curl -fsSL --retry 3 --retry-delay 2 --max-time 90 -o "/tmp/$zip" "https://downloads.rclone.org/${PINNED_RCLONE_VERSION}/$zip" \
+            && echo "$PINNED_RCLONE_SHA256  /tmp/$zip" | sha256sum --check --quiet -; then
+            unzip -q -o -j "/tmp/$zip" "rclone-${PINNED_RCLONE_VERSION}-linux-amd64/rclone" -d /tmp/rclone-bin
             sudo install -m 0755 /tmp/rclone-bin/rclone /usr/local/bin/rclone
           else
             echo "::warning::pinned rclone download or checksum failed; falling back to apt"
@@ -756,10 +757,10 @@ jobs:
           set -euo pipefail
           # Pinned release binary with checksum: a few seconds, while
           # installing from apt took 13-182 s per runner (2026-12-11).
-          zip="rclone-${RCLONE_VERSION}-linux-amd64.zip"
-          if curl -fsSL --retry 3 --retry-delay 2 --max-time 90 -o "/tmp/$zip" "https://downloads.rclone.org/${RCLONE_VERSION}/$zip" \
-            && echo "$RCLONE_SHA256  /tmp/$zip" | sha256sum --check --quiet -; then
-            unzip -q -o -j "/tmp/$zip" "rclone-${RCLONE_VERSION}-linux-amd64/rclone" -d /tmp/rclone-bin
+          zip="rclone-${PINNED_RCLONE_VERSION}-linux-amd64.zip"
+          if curl -fsSL --retry 3 --retry-delay 2 --max-time 90 -o "/tmp/$zip" "https://downloads.rclone.org/${PINNED_RCLONE_VERSION}/$zip" \
+            && echo "$PINNED_RCLONE_SHA256  /tmp/$zip" | sha256sum --check --quiet -; then
+            unzip -q -o -j "/tmp/$zip" "rclone-${PINNED_RCLONE_VERSION}-linux-amd64/rclone" -d /tmp/rclone-bin
             sudo install -m 0755 /tmp/rclone-bin/rclone /usr/local/bin/rclone
           else
             echo "::warning::pinned rclone download or checksum failed; falling back to apt"
