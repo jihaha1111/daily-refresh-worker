@@ -1077,6 +1077,7 @@ def probe_lookup_rows(
     rate_limit_recovery_rows: int = 20,
     on_result: Optional[Callable[[Dict[str, Any]], None]] = None,
     sleep_func: Callable[[float], None] = time.sleep,
+    skip_backoff_if_blocked_at_start: bool = False,
 ) -> List[Dict[str, Any]]:
     """Probe rows in order.
 
@@ -1088,6 +1089,11 @@ def probe_lookup_rows(
     retries are used up does the old stop-and-mark-unexecuted behavior apply.
     ``on_result`` receives every final row as soon as it is known so callers
     can persist partial progress.
+
+    With ``skip_backoff_if_blocked_at_start`` a rate limit on the very first
+    row skips the backoff and stops the shard at once: the runner's IP was
+    already blocked, waiting on the same IP rarely helps, and the caller can
+    rerun the shard on a fresh runner instead.
     """
     source_rows = list(rows)
     results: List[Dict[str, Any]] = []
@@ -1120,6 +1126,13 @@ def probe_lookup_rows(
                 resolved_at=resolved_at,
             )
             if result.get("view_lookup_status") != "rate_limited" or rate_limit_waits >= rate_limit_retries:
+                break
+            if skip_backoff_if_blocked_at_start and not results:
+                if progress_stream:
+                    progress_stream.write(
+                        "view lookup blocked at start: skipping backoff so the shard can rerun on a fresh runner\n"
+                    )
+                    progress_stream.flush()
                 break
             wait_seconds = rate_limit_backoff_seconds * (2 ** rate_limit_waits)
             wait_seconds += random.uniform(0, max(1.0, wait_seconds * 0.1))
@@ -1175,6 +1188,36 @@ def probe_lookup_rows(
             progress_stream.flush()
 
     return results
+
+
+BLOCKED_AT_START_STATUSES = frozenset({"rate_limited", "unexecuted_after_rate_limit"})
+
+
+def shard_blocked_at_start(rows: Iterable[Mapping[str, Any]]) -> bool:
+    """True when a shard result made no progress: the first row was rate limited
+    and every other row was left unexecuted."""
+    rows = list(rows)
+    if not rows or rows[0].get("view_lookup_status") != "rate_limited":
+        return False
+    return all(str(row.get("view_lookup_status") or "") in BLOCKED_AT_START_STATUSES for row in rows)
+
+
+def plan_blocked_shard_retry(shard_results_dir: Path) -> Dict[str, Any]:
+    """List shards whose result file shows they were blocked from the first row."""
+    shards: List[int] = []
+    for path in sorted(Path(shard_results_dir).glob("shard-*.csv")):
+        stem = path.stem.split("-", 1)[1]
+        if not stem.isdigit():
+            continue
+        with path.open(encoding="utf-8", newline="") as f:
+            if shard_blocked_at_start(csv.DictReader(f)):
+                shards.append(int(stem))
+    shards.sort()
+    return {
+        "blocked_shards": shards,
+        "has_retry": bool(shards),
+        "matrix": {"include": [{"shard": shard} for shard in shards]},
+    }
 
 
 def status_counts(rows: Iterable[Mapping[str, Any]]) -> Dict[str, int]:

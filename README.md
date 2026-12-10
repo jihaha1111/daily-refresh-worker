@@ -82,13 +82,23 @@ Static mode reuses one keep-alive connection per shard and accepts gzip. On
 HTTP 429/403 a shard waits 60s, 120s, 240s (plus jitter) and retries the same
 row, doubling the request delay; after 20 clean rows the delay halves back
 toward `sleep_seconds`. Only when the retries run out are the remaining rows
-marked `unexecuted_after_rate_limit` as before. Each probed row is written to
+marked `unexecuted_after_rate_limit` as before.
+
+The one exception is a shard that is rate limited on its very first row: that
+runner's IP was blocked before it sent anything useful, and waiting on the same
+IP did not help in practice (2026-12-11: 7 minutes of backoff, 0 rows). Such a
+shard stops at once (`--skip-backoff-if-blocked-at-start`). The
+`plan_retry` job then lists the shards blocked from the first row, and the
+`reprobe` job runs only those shards again on fresh runners (new VMs, usually
+new IPs) with the normal backoff, overwriting their shard CSV before
+`finalize` merges. Each probed row is written to
 the shard CSV immediately, and the shard CSV is uploaded even if the probe step
 fails. Every rclone retry is jittered and retried up to 7 times: the
-`RCLONE_CONFIG_GDRIVE` remote uses rclone's shared public OAuth client, whose
-Drive quota is shared by all rclone users, so "Quota exceeded" appears even
-when only one job is calling Drive. The lasting fix is a dedicated Google OAuth
-client_id/client_secret in that remote.
+`RCLONE_CONFIG_GDRIVE` remote used to rely on rclone's shared public OAuth
+client, whose Drive quota is shared by all rclone users, so "Quota exceeded"
+appeared even when only one job was calling Drive. Since 2026-12-09 the secret
+carries a dedicated Google OAuth client_id/client_secret, and a 10-shard run
+saw no quota errors.
 
 The workflow pins `apify-fingerprint-datapoints==0.13.0` and smoke-imports
 the selected Scrapling fetcher before installing its browser runtime. This
