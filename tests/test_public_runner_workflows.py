@@ -100,5 +100,23 @@ class PublicRunnerWorkflowTests(unittest.TestCase):
         self.assertNotIn("max_attempts=5", text)
         self.assertIn("hashFiles(format('shard-results/shard-{0}.csv', matrix.shard))", text)
 
+    def test_view_metrics_reprobes_shards_blocked_at_start_on_fresh_runners(self) -> None:
+        text = (WORKFLOWS / "resolve-view-metrics.yml").read_text(encoding="utf-8")
+        probe = text[text.index("  probe:\n"):text.index("  plan_retry:\n")]
+        plan = text[text.index("  plan_retry:\n"):text.index("  reprobe:\n")]
+        reprobe = text[text.index("  reprobe:\n"):text.index("  finalize:\n")]
+        finalize = text[text.index("  finalize:\n"):]
+        self.assertIn("--skip-backoff-if-blocked-at-start", probe)
+        self.assertIn("plan-blocked-retry", plan)
+        self.assertIn("view-shard-results/$GITHUB_RUN_ID", plan)
+        self.assertIn("fromJson(needs.plan_retry.outputs.matrix)", reprobe)
+        self.assertIn("needs.plan_retry.outputs.has_retry == 'true'", reprobe)
+        # The second try keeps the normal backoff so it is not cut short again.
+        self.assertNotIn("--skip-backoff-if-blocked-at-start", reprobe)
+        self.assertIn('--rate-limit-retries "$RATE_LIMIT_RETRIES"', reprobe)
+        self.assertIn("view-shard-results/$GITHUB_RUN_ID", reprobe)
+        self.assertIn("      - reprobe\n", finalize)
+        self.assertIn("needs.reprobe.result == 'skipped'", finalize)
+
 if __name__ == "__main__":
     unittest.main()

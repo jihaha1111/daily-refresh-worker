@@ -424,6 +424,232 @@ jobs:
             --missing-count-sleep-seconds "$MISSING_COUNT_SLEEP_SECONDS" \
             --sleep-seconds "$SLEEP_SECONDS" \
             --rate-limit-retries "$RATE_LIMIT_RETRIES" \
+            --skip-backoff-if-blocked-at-start \
+            --progress-interval "$PROGRESS_INTERVAL" \
+            "${diagnostic_args[@]}"
+
+      - name: Upload shard result to Drive
+        if: ${{ !cancelled() && hashFiles(format('shard-results/shard-{0}.csv', matrix.shard)) != '' }}
+        shell: bash
+        env:
+          LOOKUP_SCOPE: ${{ inputs.lookup_scope }}
+          TARGET_DATE: ${{ inputs.target_date }}
+          SHARD: ${{ matrix.shard }}
+          RUNS_REMOTE_DIR: ${{ vars.RUNS_REMOTE_DIR }}
+        run: |
+          set -euo pipefail
+          if [ "$LOOKUP_SCOPE" = "amazon_jp" ]; then
+            run_remote_dir="${RUNS_REMOTE_DIR%/}/amazon-jp/view-lookups/$TARGET_DATE"
+          else
+            run_remote_dir="${RUNS_REMOTE_DIR%/}/$TARGET_DATE"
+          fi
+          destination="$run_remote_dir/view-shard-results/$GITHUB_RUN_ID"
+          rclone_retry() {
+            local attempt=1 max_attempts=7 delay=15 wait
+            until "$@"; do
+              if [ "$attempt" -ge "$max_attempts" ]; then return 1; fi
+              wait=$((delay + RANDOM % (delay + 1)))
+              echo "rclone attempt $attempt failed; retrying in ${wait}s"
+              sleep "$wait"
+              attempt=$((attempt + 1))
+              if [ "$delay" -lt 120 ]; then delay=$((delay * 2)); fi
+            done
+          }
+          rclone_retry rclone mkdir "$destination"
+          rclone_retry rclone --contimeout 10s --timeout 90s copyto "shard-results/shard-${SHARD}.csv" "$destination/shard-${SHARD}.csv"
+
+  plan_retry:
+    name: find shards blocked at start
+    runs-on: ubuntu-22.04
+    needs:
+      - prepare
+      - probe
+    if: ${{ needs.prepare.outputs.has_work == 'true' && needs.probe.result == 'success' }}
+    outputs:
+      has_retry: ${{ steps.plan.outputs.has_retry }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install rclone
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes rclone
+
+      - name: Configure rclone remote
+        shell: bash
+        env:
+          RCLONE_CONFIG_GDRIVE: ${{ secrets.RCLONE_CONFIG_GDRIVE }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.config/rclone"
+          printf '%s' "$RCLONE_CONFIG_GDRIVE" > "$HOME/.config/rclone/rclone.conf"
+          chmod 600 "$HOME/.config/rclone/rclone.conf"
+          rclone listremotes | grep -q ':$'
+
+      - name: Find shards blocked from the first row
+        id: plan
+        shell: bash
+        env:
+          LOOKUP_SCOPE: ${{ inputs.lookup_scope }}
+          TARGET_DATE: ${{ inputs.target_date }}
+          RUNS_REMOTE_DIR: ${{ vars.RUNS_REMOTE_DIR }}
+        run: |
+          set -euo pipefail
+          mkdir -p shard-results
+          rclone_retry() {
+            local attempt=1 max_attempts=7 delay=15 wait
+            until "$@"; do
+              if [ "$attempt" -ge "$max_attempts" ]; then return 1; fi
+              wait=$((delay + RANDOM % (delay + 1)))
+              echo "rclone attempt $attempt failed; retrying in ${wait}s"
+              sleep "$wait"
+              attempt=$((attempt + 1))
+              if [ "$delay" -lt 120 ]; then delay=$((delay * 2)); fi
+            done
+          }
+          if [ "$LOOKUP_SCOPE" = "amazon_jp" ]; then
+            run_remote_dir="${RUNS_REMOTE_DIR%/}/amazon-jp/view-lookups/$TARGET_DATE"
+          else
+            run_remote_dir="${RUNS_REMOTE_DIR%/}/$TARGET_DATE"
+          fi
+          rclone_retry rclone --contimeout 10s --timeout 90s copy "$run_remote_dir/view-shard-results/$GITHUB_RUN_ID" shard-results
+          python3 resolve_view_lookup_inputs.py plan-blocked-retry \
+            --shard-results-dir shard-results \
+            --matrix-file retry-matrix.json | tee plan.json
+          HAS_RETRY=$(python3 -c 'import json; print(str(json.load(open("plan.json"))["has_retry"]).lower())')
+          echo "has_retry=$HAS_RETRY" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(tr -d '\n' < retry-matrix.json)" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Shards blocked at start"
+            echo "- $(python3 -c 'import json; print(json.load(open("plan.json"))["blocked_shards"])')"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  reprobe:
+    # A runner whose IP is blocked from the first request rarely recovers by
+    # waiting, so those shards skip the backoff in "probe" and run once more
+    # here on fresh runners (new VMs, usually new IPs) with the normal backoff.
+    name: reprobe blocked shard ${{ matrix.shard }}
+    runs-on: ubuntu-22.04
+    needs:
+      - prepare
+      - plan_retry
+    if: ${{ needs.plan_retry.outputs.has_retry == 'true' }}
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJson(inputs.max_parallel) }}
+      matrix: ${{ fromJson(needs.plan_retry.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install Scrapling fetcher dependencies
+        if: ${{ inputs.probe_mode != 'static' }}
+        shell: bash
+        env:
+          PROBE_MODE: ${{ inputs.probe_mode }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip
+          python3 -m pip install \
+            "scrapling[fetchers]" \
+            "apify-fingerprint-datapoints==0.13.0"
+          if [ "$PROBE_MODE" = "scrapling-stealth" ]; then
+            python3 -c "from scrapling.fetchers import StealthyFetcher"
+            scrapling install
+          else
+            python3 -c "from scrapling.fetchers import DynamicFetcher"
+            python3 -m playwright install --with-deps chromium
+          fi
+
+      - name: Install rclone
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes rclone
+
+      - name: Configure rclone remote
+        shell: bash
+        env:
+          RCLONE_CONFIG_GDRIVE: ${{ secrets.RCLONE_CONFIG_GDRIVE }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.config/rclone"
+          printf '%s' "$RCLONE_CONFIG_GDRIVE" > "$HOME/.config/rclone/rclone.conf"
+          chmod 600 "$HOME/.config/rclone/rclone.conf"
+          rclone listremotes | grep -q ':$'
+
+      - name: Download shard input from Drive
+        shell: bash
+        env:
+          LOOKUP_SCOPE: ${{ inputs.lookup_scope }}
+          TARGET_DATE: ${{ inputs.target_date }}
+          SHARD: ${{ matrix.shard }}
+          RUNS_REMOTE_DIR: ${{ vars.RUNS_REMOTE_DIR }}
+        run: |
+          set -euo pipefail
+          mkdir -p shards
+          rclone_retry() {
+            local attempt=1 max_attempts=7 delay=15 wait
+            until "$@"; do
+              if [ "$attempt" -ge "$max_attempts" ]; then return 1; fi
+              wait=$((delay + RANDOM % (delay + 1)))
+              echo "rclone attempt $attempt failed; retrying in ${wait}s"
+              sleep "$wait"
+              attempt=$((attempt + 1))
+              if [ "$delay" -lt 120 ]; then delay=$((delay * 2)); fi
+            done
+          }
+          if [ "$LOOKUP_SCOPE" = "amazon_jp" ]; then
+            run_remote_dir="${RUNS_REMOTE_DIR%/}/amazon-jp/view-lookups/$TARGET_DATE"
+          else
+            run_remote_dir="${RUNS_REMOTE_DIR%/}/$TARGET_DATE"
+          fi
+          rclone_retry rclone --contimeout 10s --timeout 90s copyto "$run_remote_dir/view-shards/$GITHUB_RUN_ID/shard-${SHARD}.tsv" "shards/shard-${SHARD}.tsv"
+          test -s "shards/shard-${SHARD}.tsv"
+
+      - name: Probe view metrics
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          TIMEOUT_SECONDS: ${{ inputs.timeout_seconds }}
+          FETCH_ATTEMPTS: ${{ inputs.fetch_attempts }}
+          MISSING_COUNT_ATTEMPTS: ${{ inputs.missing_count_attempts }}
+          MISSING_COUNT_SLEEP_SECONDS: ${{ inputs.missing_count_sleep_seconds }}
+          SLEEP_SECONDS: ${{ inputs.sleep_seconds }}
+          RATE_LIMIT_RETRIES: ${{ inputs.rate_limit_retries }}
+          PROGRESS_INTERVAL: ${{ inputs.progress_interval }}
+          LOG_DIAGNOSTICS: ${{ inputs.log_diagnostics }}
+          PROBE_MODE: ${{ inputs.probe_mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p shard-results
+          diagnostic_args=()
+          if [ "$LOG_DIAGNOSTICS" = "true" ]; then diagnostic_args=(--log-diagnostics); fi
+          python3 resolve_view_lookup_inputs.py probe-shard \
+            --input "shards/shard-${SHARD}.tsv" \
+            --output "shard-results/shard-${SHARD}.csv" \
+            --probe-mode "$PROBE_MODE" \
+            --timeout-seconds "$TIMEOUT_SECONDS" \
+            --fetch-attempts "$FETCH_ATTEMPTS" \
+            --missing-count-attempts "$MISSING_COUNT_ATTEMPTS" \
+            --missing-count-sleep-seconds "$MISSING_COUNT_SLEEP_SECONDS" \
+            --sleep-seconds "$SLEEP_SECONDS" \
+            --rate-limit-retries "$RATE_LIMIT_RETRIES" \
             --progress-interval "$PROGRESS_INTERVAL" \
             "${diagnostic_args[@]}"
 
@@ -463,7 +689,9 @@ jobs:
     needs:
       - prepare
       - probe
-    if: ${{ always() && needs.prepare.result == 'success' && (needs.prepare.outputs.has_work != 'true' || needs.probe.result == 'success') }}
+      - plan_retry
+      - reprobe
+    if: ${{ always() && needs.prepare.result == 'success' && (needs.prepare.outputs.has_work != 'true' || (needs.probe.result == 'success' && needs.plan_retry.result == 'success' && (needs.reprobe.result == 'success' || needs.reprobe.result == 'skipped'))) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6

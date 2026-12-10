@@ -1,4 +1,6 @@
+import csv
 import gzip
+import tempfile
 import sys
 import threading
 import unittest
@@ -15,7 +17,9 @@ from threads_coupang_pipeline.view_lookup_resolver import (  # noqa: E402
     HttpResponse,
     KeepAliveHttpClient,
     decode_http_body,
+    plan_blocked_shard_retry,
     probe_lookup_rows,
+    shard_blocked_at_start,
 )
 
 
@@ -199,6 +203,86 @@ class RateLimitBackoffTest(unittest.TestCase):
         request_delays = [s for s in sleeps if s < 30]
         # Row 0 (after its retry) and row 1 are the two clean rows, so the delay halves after row 1.
         self.assertEqual(request_delays, [2.0, 1.0, 1.0, 1.0, 1.0])
+
+
+class BlockedAtStartTest(unittest.TestCase):
+    ROWS = RateLimitBackoffTest.ROWS
+
+    def test_first_row_rate_limited_skips_backoff_and_stops(self) -> None:
+        sleeps = []
+        calls = []
+
+        def fake_fetch(url: str) -> HttpResponse:
+            calls.append(url)
+            return HttpResponse(status=429, body="", final_url=url, error="too_many_requests")
+
+        results = probe_lookup_rows(
+            self.ROWS,
+            fetch_func=fake_fetch,
+            sleep_seconds=1.0,
+            rate_limit_retries=3,
+            rate_limit_backoff_seconds=60.0,
+            skip_backoff_if_blocked_at_start=True,
+            sleep_func=sleeps.append,
+        )
+
+        self.assertEqual(
+            [r["view_lookup_status"] for r in results],
+            ["rate_limited", "unexecuted_after_rate_limit", "unexecuted_after_rate_limit"],
+        )
+        self.assertEqual(sleeps, [])  # no 60/120/240 s waits on the blocked IP
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(shard_blocked_at_start(results))
+
+    def test_rate_limit_after_progress_still_backs_off(self) -> None:
+        sleeps = []
+        calls = []
+
+        def fake_fetch(url: str) -> HttpResponse:
+            calls.append(url)
+            if url.endswith("TWO") and calls.count(url) == 1:
+                return HttpResponse(status=429, body="", final_url=url, error="too_many_requests")
+            code = url.rsplit("/", 1)[-1]
+            return HttpResponse(status=200, body=f'{{"code":"{code}","view_count":5}}', final_url=url)
+
+        results = probe_lookup_rows(
+            self.ROWS,
+            fetch_func=fake_fetch,
+            sleep_seconds=1.0,
+            rate_limit_retries=3,
+            rate_limit_backoff_seconds=60.0,
+            skip_backoff_if_blocked_at_start=True,
+            sleep_func=sleeps.append,
+        )
+
+        self.assertEqual([r["view_lookup_status"] for r in results], ["resolved"] * 3)
+        self.assertEqual(len([s for s in sleeps if s >= 60]), 1)
+        self.assertFalse(shard_blocked_at_start(results))
+
+    def test_plan_lists_only_shards_blocked_from_first_row(self) -> None:
+        shards = {
+            1: ["rate_limited", "unexecuted_after_rate_limit"],  # blocked at start
+            2: ["resolved", "resolved"],
+            3: ["resolved", "rate_limited", "unexecuted_after_rate_limit"],  # blocked later
+            10: ["rate_limited"],  # one-row shard, blocked
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for shard, statuses in shards.items():
+                with (Path(tmp) / f"shard-{shard}.csv").open("w", encoding="utf-8", newline="") as f:
+                    writer = csv.DictWriter(f, fieldnames=["idx", "url", "view_lookup_status"])
+                    writer.writeheader()
+                    for i, status in enumerate(statuses):
+                        writer.writerow({"idx": i, "url": f"u{i}", "view_lookup_status": status})
+            plan = plan_blocked_shard_retry(Path(tmp))
+
+        self.assertEqual(plan["blocked_shards"], [1, 10])
+        self.assertTrue(plan["has_retry"])
+        self.assertEqual(plan["matrix"], {"include": [{"shard": 1}, {"shard": 10}]})
+
+    def test_plan_without_blocked_shards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = plan_blocked_shard_retry(Path(tmp))
+        self.assertEqual(plan, {"blocked_shards": [], "has_retry": False, "matrix": {"include": []}})
 
 
 if __name__ == "__main__":

@@ -19,6 +19,8 @@ if str(SRC) not in sys.path:
 
 from threads_coupang_pipeline.lookup_prepare import write_csv_rows, write_json  # noqa: E402
 from threads_coupang_pipeline.view_lookup_resolver import (  # noqa: E402
+    plan_blocked_shard_retry,
+    shard_blocked_at_start,
     PROBE_MODES,
     VIEW_LOOKUP_STATE_FIELDS,
     merge_view_lookup_outputs,
@@ -114,6 +116,7 @@ def cmd_probe_shard(args: argparse.Namespace) -> int:
             on_result=write_partial,
             rate_limit_retries=args.rate_limit_retries,
             rate_limit_backoff_seconds=args.rate_limit_backoff_seconds,
+            skip_backoff_if_blocked_at_start=args.skip_backoff_if_blocked_at_start,
             timeout_seconds=args.timeout_seconds,
             sleep_seconds=args.sleep_seconds,
             user_agent=args.user_agent,
@@ -143,8 +146,19 @@ def cmd_probe_shard(args: argparse.Namespace) -> int:
             "status_counts": status_counts,
             "elapsed_seconds": round(elapsed, 1),
             "seconds_per_row": round(elapsed / len(results), 3) if results else None,
+            "blocked_at_start": shard_blocked_at_start(results),
         }
     )
+    return 0
+
+
+def cmd_plan_blocked_retry(args: argparse.Namespace) -> int:
+    plan = plan_blocked_shard_retry(Path(args.shard_results_dir))
+    if args.matrix_file:
+        matrix_path = Path(args.matrix_file)
+        matrix_path.parent.mkdir(parents=True, exist_ok=True)
+        matrix_path.write_text(json.dumps(plan["matrix"], separators=(",", ":")) + "\n", encoding="utf-8")
+    print_summary({"blocked_shards": plan["blocked_shards"], "has_retry": plan["has_retry"]})
     return 0
 
 
@@ -235,7 +249,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=60.0,
         help="First backoff after a rate limit; doubles on each further retry.",
     )
+    probe_shard.add_argument(
+        "--skip-backoff-if-blocked-at-start",
+        action="store_true",
+        help="If the first row is rate limited, stop at once instead of backing off so the shard can rerun on a fresh runner.",
+    )
     probe_shard.set_defaults(func=cmd_probe_shard)
+
+    plan_blocked = subparsers.add_parser("plan-blocked-retry")
+    plan_blocked.add_argument("--shard-results-dir", required=True)
+    plan_blocked.add_argument("--matrix-file", help="Write the GitHub matrix for blocked shards here.")
+    plan_blocked.set_defaults(func=cmd_plan_blocked_retry)
 
     merge = subparsers.add_parser("merge")
     merge.add_argument(
