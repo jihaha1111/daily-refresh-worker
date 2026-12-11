@@ -134,20 +134,32 @@ class PublicRunnerWorkflowTests(unittest.TestCase):
         self.assertIn("!contains(needs.*.result, 'failure')", finalize)
         self.assertIn("!contains(needs.*.result, 'cancelled')", finalize)
 
-    def test_view_metrics_installs_pinned_rclone_binary_with_checksum(self) -> None:
-        text = (WORKFLOWS / "resolve-view-metrics.yml").read_text(encoding="utf-8")
-        self.assertRegex(text, r"\n  PINNED_RCLONE_VERSION: v\d+\.\d+\.\d+\n")
-        self.assertRegex(text, r"\n  PINNED_RCLONE_SHA256: [0-9a-f]{64}\n")
+    def test_every_workflow_installs_pinned_rclone_through_shared_action(self) -> None:
+        action = (WORKFLOWS.parent / "actions" / "install-rclone" / "action.yml").read_text(encoding="utf-8")
+        self.assertIn("using: composite", action)
+        self.assertRegex(action, r"\n    default: v\d+\.\d+\.\d+\n")
+        self.assertRegex(action, r"\n    default: [0-9a-f]{64}\n")
+        self.assertIn("https://downloads.rclone.org/${PINNED_RCLONE_VERSION}/$zip", action)
+        self.assertIn("sha256sum --check --quiet -", action)
+        # apt stays only as a fallback after a failed download or checksum.
+        self.assertLess(action.index("sha256sum"), action.index("apt-get update"))
         # rclone treats RCLONE_<FLAG> variables as flags; RCLONE_VERSION broke a run.
-        self.assertNotRegex(text, r"\n\s+RCLONE_(VERSION|SHA256):")
-        steps = text.split("      - name: Install rclone\n")[1:]
-        self.assertEqual(len(steps), 4)  # prepare, probe (reused by reprobe rounds), plan_retry, finalize
-        for step in steps:
-            body = step.split("      - name:", 1)[0]
-            self.assertIn("https://downloads.rclone.org/${PINNED_RCLONE_VERSION}/$zip", body)
-            self.assertIn('sha256sum --check --quiet -', body)
-            # apt stays only as a fallback after a failed download or checksum.
-            self.assertLess(body.index("sha256sum"), body.index("apt-get update"))
+        self.assertNotRegex(action, r"\n\s+RCLONE_(VERSION|SHA256):")
+
+        users = 0
+        for workflow in sorted(WORKFLOWS.glob("*.yml")):
+            text = workflow.read_text(encoding="utf-8")
+            self.assertNotIn("apt-get install --yes rclone", text, workflow.name)
+            self.assertNotIn("PINNED_RCLONE", text, workflow.name)
+            steps = text.split("      - name: Install rclone\n")[1:]
+            for step in steps:
+                body = step.split("      - name:", 1)[0]
+                self.assertEqual(body.strip(), "uses: ./.github/actions/install-rclone", workflow.name)
+                # A local action needs the repository checked out first.
+                self.assertIn("uses: actions/checkout@", text[:text.index(step)], workflow.name)
+            if steps:
+                users += 1
+        self.assertEqual(users, 5)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,37 @@
+name: Install pinned rclone
+description: >-
+  Install a pinned rclone release binary after checking its SHA-256.
+  Takes a few seconds; installing from apt took 13-182 s per runner (2026-12-11).
+  Falls back to apt only if the download or the checksum fails.
+# Input and variable names must not start with RCLONE_: rclone reads
+# RCLONE_<FLAG> environment variables as flags (RCLONE_VERSION broke a run).
+inputs:
+  version:
+    description: rclone release tag
+    required: false
+    default: v1.73.5
+  sha256:
+    description: SHA-256 of rclone-<version>-linux-amd64.zip
+    required: false
+    default: 932cf4b7484de74d82b4875488e0009469fd21f9904673385184520fe11a1bf0
+runs:
+  using: composite
+  steps:
+    - name: Install rclone
+      shell: bash
+      env:
+        PINNED_RCLONE_VERSION: ${{ inputs.version }}
+        PINNED_RCLONE_SHA256: ${{ inputs.sha256 }}
+      run: |
+        set -euo pipefail
+        zip="rclone-${PINNED_RCLONE_VERSION}-linux-amd64.zip"
+        if curl -fsSL --retry 3 --retry-delay 2 --max-time 90 -o "/tmp/$zip" "https://downloads.rclone.org/${PINNED_RCLONE_VERSION}/$zip" \
+          && echo "$PINNED_RCLONE_SHA256  /tmp/$zip" | sha256sum --check --quiet -; then
+          unzip -q -o -j "/tmp/$zip" "rclone-${PINNED_RCLONE_VERSION}-linux-amd64/rclone" -d /tmp/rclone-bin
+          sudo install -m 0755 /tmp/rclone-bin/rclone /usr/local/bin/rclone
+        else
+          echo "::warning::pinned rclone download or checksum failed; falling back to apt"
+          sudo apt-get update
+          sudo apt-get install --yes rclone
+        fi
+        rclone version | head -1
