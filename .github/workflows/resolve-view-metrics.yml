@@ -338,7 +338,7 @@ jobs:
       fail-fast: false
       max-parallel: ${{ fromJson(inputs.max_parallel) }}
       matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
-    steps:
+    steps: &probe_shard_steps
       - name: Checkout
         uses: actions/checkout@v6
 
@@ -496,7 +496,7 @@ jobs:
     outputs:
       has_retry: ${{ steps.plan.outputs.has_retry }}
       matrix: ${{ steps.plan.outputs.matrix }}
-    steps:
+    steps: &plan_retry_steps
       - name: Checkout
         uses: actions/checkout@v6
 
@@ -573,10 +573,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   reprobe:
-    # A runner whose IP is blocked from the first request rarely recovers by
-    # waiting, so those shards skip the backoff in "probe" and run once more
-    # here on fresh runners (new VMs, usually new IPs) with the normal backoff.
-    name: reprobe blocked shard ${{ matrix.shard }}
+    # A runner whose IP is blocked from the first request did not recover by
+    # waiting (2026-12-11: 1-2-4 min backoff, 0 rows, twice), so a blocked
+    # shard stops at once and runs again on a fresh runner (new VM, usually a
+    # new IP). Up to three fresh runners in a row; a shard still blocked after
+    # round 3 keeps its rate_limited rows and the run finishes.
+    name: reprobe blocked shard ${{ matrix.shard }} (round 1)
     runs-on: ubuntu-22.04
     needs:
       - prepare
@@ -586,152 +588,57 @@ jobs:
       fail-fast: false
       max-parallel: ${{ fromJson(inputs.max_parallel) }}
       matrix: ${{ fromJson(needs.plan_retry.outputs.matrix) }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+    steps: *probe_shard_steps
 
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.11"
+  plan_retry_2:
+    name: find shards still blocked at start (round 2)
+    runs-on: ubuntu-22.04
+    needs:
+      - prepare
+      - reprobe
+    if: ${{ needs.reprobe.result == 'success' }}
+    outputs:
+      has_retry: ${{ steps.plan.outputs.has_retry }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps: *plan_retry_steps
 
-      - name: Install Scrapling fetcher dependencies
-        if: ${{ inputs.probe_mode != 'static' }}
-        shell: bash
-        env:
-          PROBE_MODE: ${{ inputs.probe_mode }}
-        run: |
-          set -euo pipefail
-          python3 -m pip install --upgrade pip
-          python3 -m pip install \
-            "scrapling[fetchers]" \
-            "apify-fingerprint-datapoints==0.13.0"
-          if [ "$PROBE_MODE" = "scrapling-stealth" ]; then
-            python3 -c "from scrapling.fetchers import StealthyFetcher"
-            scrapling install
-          else
-            python3 -c "from scrapling.fetchers import DynamicFetcher"
-            python3 -m playwright install --with-deps chromium
-          fi
+  reprobe_2:
+    name: reprobe blocked shard ${{ matrix.shard }} (round 2)
+    runs-on: ubuntu-22.04
+    needs:
+      - prepare
+      - plan_retry_2
+    if: ${{ needs.plan_retry_2.outputs.has_retry == 'true' }}
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJson(inputs.max_parallel) }}
+      matrix: ${{ fromJson(needs.plan_retry_2.outputs.matrix) }}
+    steps: *probe_shard_steps
 
-      - name: Install rclone
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Pinned release binary with checksum: a few seconds, while
-          # installing from apt took 13-182 s per runner (2026-12-11).
-          zip="rclone-${PINNED_RCLONE_VERSION}-linux-amd64.zip"
-          if curl -fsSL --retry 3 --retry-delay 2 --max-time 90 -o "/tmp/$zip" "https://downloads.rclone.org/${PINNED_RCLONE_VERSION}/$zip" \
-            && echo "$PINNED_RCLONE_SHA256  /tmp/$zip" | sha256sum --check --quiet -; then
-            unzip -q -o -j "/tmp/$zip" "rclone-${PINNED_RCLONE_VERSION}-linux-amd64/rclone" -d /tmp/rclone-bin
-            sudo install -m 0755 /tmp/rclone-bin/rclone /usr/local/bin/rclone
-          else
-            echo "::warning::pinned rclone download or checksum failed; falling back to apt"
-            sudo apt-get update
-            sudo apt-get install --yes rclone
-          fi
-          rclone version | head -1
+  plan_retry_3:
+    name: find shards still blocked at start (round 3)
+    runs-on: ubuntu-22.04
+    needs:
+      - prepare
+      - reprobe_2
+    if: ${{ needs.reprobe_2.result == 'success' }}
+    outputs:
+      has_retry: ${{ steps.plan.outputs.has_retry }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps: *plan_retry_steps
 
-      - name: Configure rclone remote
-        shell: bash
-        env:
-          RCLONE_CONFIG_GDRIVE: ${{ secrets.RCLONE_CONFIG_GDRIVE }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.config/rclone"
-          printf '%s' "$RCLONE_CONFIG_GDRIVE" > "$HOME/.config/rclone/rclone.conf"
-          chmod 600 "$HOME/.config/rclone/rclone.conf"
-          rclone listremotes | grep -q ':$'
-
-      - name: Download shard input from Drive
-        shell: bash
-        env:
-          LOOKUP_SCOPE: ${{ inputs.lookup_scope }}
-          TARGET_DATE: ${{ inputs.target_date }}
-          SHARD: ${{ matrix.shard }}
-          RUNS_REMOTE_DIR: ${{ vars.RUNS_REMOTE_DIR }}
-        run: |
-          set -euo pipefail
-          mkdir -p shards
-          rclone_retry() {
-            local attempt=1 max_attempts=7 delay=15 wait
-            until "$@"; do
-              if [ "$attempt" -ge "$max_attempts" ]; then return 1; fi
-              wait=$((delay + RANDOM % (delay + 1)))
-              echo "rclone attempt $attempt failed; retrying in ${wait}s"
-              sleep "$wait"
-              attempt=$((attempt + 1))
-              if [ "$delay" -lt 120 ]; then delay=$((delay * 2)); fi
-            done
-          }
-          if [ "$LOOKUP_SCOPE" = "amazon_jp" ]; then
-            run_remote_dir="${RUNS_REMOTE_DIR%/}/amazon-jp/view-lookups/$TARGET_DATE"
-          else
-            run_remote_dir="${RUNS_REMOTE_DIR%/}/$TARGET_DATE"
-          fi
-          rclone_retry rclone --contimeout 10s --timeout 90s copyto "$run_remote_dir/view-shards/$GITHUB_RUN_ID/shard-${SHARD}.tsv" "shards/shard-${SHARD}.tsv"
-          test -s "shards/shard-${SHARD}.tsv"
-
-      - name: Probe view metrics
-        shell: bash
-        env:
-          SHARD: ${{ matrix.shard }}
-          TIMEOUT_SECONDS: ${{ inputs.timeout_seconds }}
-          FETCH_ATTEMPTS: ${{ inputs.fetch_attempts }}
-          MISSING_COUNT_ATTEMPTS: ${{ inputs.missing_count_attempts }}
-          MISSING_COUNT_SLEEP_SECONDS: ${{ inputs.missing_count_sleep_seconds }}
-          SLEEP_SECONDS: ${{ inputs.sleep_seconds }}
-          RATE_LIMIT_RETRIES: ${{ inputs.rate_limit_retries }}
-          PROGRESS_INTERVAL: ${{ inputs.progress_interval }}
-          LOG_DIAGNOSTICS: ${{ inputs.log_diagnostics }}
-          PROBE_MODE: ${{ inputs.probe_mode }}
-        run: |
-          set -euo pipefail
-          mkdir -p shard-results
-          diagnostic_args=()
-          if [ "$LOG_DIAGNOSTICS" = "true" ]; then diagnostic_args=(--log-diagnostics); fi
-          python3 resolve_view_lookup_inputs.py probe-shard \
-            --input "shards/shard-${SHARD}.tsv" \
-            --output "shard-results/shard-${SHARD}.csv" \
-            --probe-mode "$PROBE_MODE" \
-            --timeout-seconds "$TIMEOUT_SECONDS" \
-            --fetch-attempts "$FETCH_ATTEMPTS" \
-            --missing-count-attempts "$MISSING_COUNT_ATTEMPTS" \
-            --missing-count-sleep-seconds "$MISSING_COUNT_SLEEP_SECONDS" \
-            --sleep-seconds "$SLEEP_SECONDS" \
-            --rate-limit-retries "$RATE_LIMIT_RETRIES" \
-            --progress-interval "$PROGRESS_INTERVAL" \
-            "${diagnostic_args[@]}"
-
-      - name: Upload shard result to Drive
-        if: ${{ !cancelled() && hashFiles(format('shard-results/shard-{0}.csv', matrix.shard)) != '' }}
-        shell: bash
-        env:
-          LOOKUP_SCOPE: ${{ inputs.lookup_scope }}
-          TARGET_DATE: ${{ inputs.target_date }}
-          SHARD: ${{ matrix.shard }}
-          RUNS_REMOTE_DIR: ${{ vars.RUNS_REMOTE_DIR }}
-        run: |
-          set -euo pipefail
-          if [ "$LOOKUP_SCOPE" = "amazon_jp" ]; then
-            run_remote_dir="${RUNS_REMOTE_DIR%/}/amazon-jp/view-lookups/$TARGET_DATE"
-          else
-            run_remote_dir="${RUNS_REMOTE_DIR%/}/$TARGET_DATE"
-          fi
-          destination="$run_remote_dir/view-shard-results/$GITHUB_RUN_ID"
-          rclone_retry() {
-            local attempt=1 max_attempts=7 delay=15 wait
-            until "$@"; do
-              if [ "$attempt" -ge "$max_attempts" ]; then return 1; fi
-              wait=$((delay + RANDOM % (delay + 1)))
-              echo "rclone attempt $attempt failed; retrying in ${wait}s"
-              sleep "$wait"
-              attempt=$((attempt + 1))
-              if [ "$delay" -lt 120 ]; then delay=$((delay * 2)); fi
-            done
-          }
-          rclone_retry rclone mkdir "$destination"
-          rclone_retry rclone --contimeout 10s --timeout 90s copyto "shard-results/shard-${SHARD}.csv" "$destination/shard-${SHARD}.csv"
+  reprobe_3:
+    name: reprobe blocked shard ${{ matrix.shard }} (round 3)
+    runs-on: ubuntu-22.04
+    needs:
+      - prepare
+      - plan_retry_3
+    if: ${{ needs.plan_retry_3.outputs.has_retry == 'true' }}
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJson(inputs.max_parallel) }}
+      matrix: ${{ fromJson(needs.plan_retry_3.outputs.matrix) }}
+    steps: *probe_shard_steps
 
   finalize:
     name: merge and upload view metrics
@@ -741,7 +648,13 @@ jobs:
       - probe
       - plan_retry
       - reprobe
-    if: ${{ always() && needs.prepare.result == 'success' && (needs.prepare.outputs.has_work != 'true' || (needs.probe.result == 'success' && needs.plan_retry.result == 'success' && (needs.reprobe.result == 'success' || needs.reprobe.result == 'skipped'))) }}
+      - plan_retry_2
+      - reprobe_2
+      - plan_retry_3
+      - reprobe_3
+    # Later retry rounds are skipped when nothing is blocked, so "skipped" is fine;
+    # any failed or cancelled probe/plan job stops the merge.
+    if: ${{ always() && needs.prepare.result == 'success' && (needs.prepare.outputs.has_work != 'true' || (needs.probe.result == 'success' && needs.plan_retry.result == 'success')) && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
