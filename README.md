@@ -90,8 +90,13 @@ IP did not help in practice (2026-12-11: 7 minutes of backoff, 0 rows). Such a
 shard stops at once (`--skip-backoff-if-blocked-at-start`). The
 `plan_retry` job then lists the shards blocked from the first row, and the
 `reprobe` job runs only those shards again on fresh runners (new VMs, usually
-new IPs) with the normal backoff, overwriting their shard CSV before
-`finalize` merges. Each probed row is written to
+new IPs), overwriting their shard CSV. A fresh runner can be blocked from the
+first row too (2026-12-11: it waited 7.5 minutes for 0 rows, and a third runner
+then finished the shard in 51 s), so the retry rounds also stop at once and
+`plan_retry_2`/`reprobe_2` and `plan_retry_3`/`reprobe_3` move a still-blocked
+shard to another fresh runner. After round 3 a still-blocked shard keeps its
+`rate_limited` rows and `finalize` merges as usual. The rounds reuse the same
+steps through the YAML anchors `probe_shard_steps` and `plan_retry_steps`. Each probed row is written to
 the shard CSV immediately, and the shard CSV is uploaded even if the probe step
 fails. Every rclone retry is jittered and retried up to 7 times: the
 `RCLONE_CONFIG_GDRIVE` remote used to rely on rclone's shared public OAuth

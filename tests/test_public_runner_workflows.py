@@ -104,19 +104,35 @@ class PublicRunnerWorkflowTests(unittest.TestCase):
         text = (WORKFLOWS / "resolve-view-metrics.yml").read_text(encoding="utf-8")
         probe = text[text.index("  probe:\n"):text.index("  plan_retry:\n")]
         plan = text[text.index("  plan_retry:\n"):text.index("  reprobe:\n")]
-        reprobe = text[text.index("  reprobe:\n"):text.index("  finalize:\n")]
         finalize = text[text.index("  finalize:\n"):]
+        self.assertIn("    steps: &probe_shard_steps\n", probe)
         self.assertIn("--skip-backoff-if-blocked-at-start", probe)
+        self.assertIn("view-shard-results/$GITHUB_RUN_ID", probe)
+        self.assertIn("    steps: &plan_retry_steps\n", plan)
         self.assertIn("plan-blocked-retry", plan)
         self.assertIn("view-shard-results/$GITHUB_RUN_ID", plan)
-        self.assertIn("fromJson(needs.plan_retry.outputs.matrix)", reprobe)
-        self.assertIn("needs.plan_retry.outputs.has_retry == 'true'", reprobe)
-        # The second try keeps the normal backoff so it is not cut short again.
-        self.assertNotIn("--skip-backoff-if-blocked-at-start", reprobe)
-        self.assertIn('--rate-limit-retries "$RATE_LIMIT_RETRIES"', reprobe)
-        self.assertIn("view-shard-results/$GITHUB_RUN_ID", reprobe)
-        self.assertIn("      - reprobe\n", finalize)
-        self.assertIn("needs.reprobe.result == 'skipped'", finalize)
+        # A runner blocked from the first row did not recover by waiting
+        # (2026-12-11), so every retry round also stops at once and the next
+        # round moves the shard to another fresh runner, up to three rounds.
+        rounds = [("plan_retry", "reprobe", "probe"), ("plan_retry_2", "reprobe_2", "reprobe"), ("plan_retry_3", "reprobe_3", "reprobe_2")]
+        for plan_job, reprobe_job, previous in rounds:
+            reprobe = text[text.index(f"  {reprobe_job}:\n"):]
+            reprobe = reprobe[:reprobe.index("\n\n  ") + 1]
+            self.assertIn(f"      - {plan_job}\n", reprobe)
+            self.assertIn(f"needs.{plan_job}.outputs.has_retry == 'true'", reprobe)
+            self.assertIn(f"fromJson(needs.{plan_job}.outputs.matrix)", reprobe)
+            self.assertIn("    steps: *probe_shard_steps\n", reprobe)
+            self.assertIn(f"      - {reprobe_job}\n", finalize)
+            if plan_job != "plan_retry":
+                later_plan = text[text.index(f"  {plan_job}:\n"):]
+                later_plan = later_plan[:later_plan.index("\n\n  ") + 1]
+                self.assertIn(f"      - {previous}\n", later_plan)
+                self.assertIn(f"needs.{previous}.result == 'success'", later_plan)
+                self.assertIn("    steps: *plan_retry_steps\n", later_plan)
+                self.assertIn(f"      - {plan_job}\n", finalize)
+        self.assertNotIn("  reprobe_4:\n", text)
+        self.assertIn("!contains(needs.*.result, 'failure')", finalize)
+        self.assertIn("!contains(needs.*.result, 'cancelled')", finalize)
 
     def test_view_metrics_installs_pinned_rclone_binary_with_checksum(self) -> None:
         text = (WORKFLOWS / "resolve-view-metrics.yml").read_text(encoding="utf-8")
@@ -125,7 +141,7 @@ class PublicRunnerWorkflowTests(unittest.TestCase):
         # rclone treats RCLONE_<FLAG> variables as flags; RCLONE_VERSION broke a run.
         self.assertNotRegex(text, r"\n\s+RCLONE_(VERSION|SHA256):")
         steps = text.split("      - name: Install rclone\n")[1:]
-        self.assertEqual(len(steps), 5)  # prepare, probe, plan_retry, reprobe, finalize
+        self.assertEqual(len(steps), 4)  # prepare, probe (reused by reprobe rounds), plan_retry, finalize
         for step in steps:
             body = step.split("      - name:", 1)[0]
             self.assertIn("https://downloads.rclone.org/${PINNED_RCLONE_VERSION}/$zip", body)
