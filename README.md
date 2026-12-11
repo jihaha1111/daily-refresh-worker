@@ -16,6 +16,11 @@ Variables:
 - `RUNS_REMOTE_DIR`: rclone path to the per-date run artifact directory
 - `MEDIA_CACHE_REMOTE_DIR`: rclone path to the per-date media cache directory
 
+Every workflow installs rclone through `.github/actions/install-rclone`: a pinned
+release binary checked against its SHA-256 (a few seconds; apt took 13-182 s per
+runner), with apt only as a fallback. Change the version and checksum in that one
+file. Do not name its inputs or variables `RCLONE_*`, because rclone reads those as flags.
+
 Do not commit real Drive URLs, folder IDs, tokens, raw files, generated CSVs, or media files.
 
 ## Operating Flow
